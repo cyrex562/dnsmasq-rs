@@ -30,6 +30,19 @@ cargo build --release
 dnsmasq-rs --conf-file=/etc/dnsmasq-rs.conf
 ```
 
+### dnsmasq-rs extensions
+
+Besides upstream's options, dnsmasq-rs accepts a few of its own in the config
+file (no upstream counterpart), among them:
+
+- `bind-vrf=<device>`: bind every DNS and DHCP listening socket to `<device>`
+  (`SO_BINDTODEVICE`, Linux only), normally a VRF the served interfaces are
+  enslaved to, so the daemon answers inside that VRF without the host-wide
+  `net.ipv4.*_l3mdev_accept` sysctls. With a single `interface=`, the DHCP
+  socket stays bound to that interface (which receives the VRF's traffic
+  too). For names-only DNS in a VRF, combine it with `no-resolv` and no
+  `server=` lines: names outside its local zones are answered `REFUSED`.
+
 ## Running as a service
 
 A systemd unit template is provided in [`contrib/systemd/`](contrib/systemd/)

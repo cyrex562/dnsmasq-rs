@@ -1152,11 +1152,11 @@ pub fn make_duid(
 ///
 /// Port of `dhcp6_init()` (dhcp6.c:35-88).
 #[cfg(unix)]
-pub fn dhcp6_init(nowild: bool) -> std::io::Result<std::os::unix::io::RawFd> {
+pub fn dhcp6_init(nowild: bool, device: Option<&str>) -> std::io::Result<std::os::unix::io::RawFd> {
     use crate::network::{make_sock, SockType};
 
     let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, DHCPV6_SERVER_PORT, 0, 0));
-    make_sock(addr, SockType::Udp, nowild)
+    make_sock(addr, SockType::Udp, nowild, device)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2343,11 +2343,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dhcp6_init_binds_port_547_or_skips_without_privilege() {
-        match dhcp6_init(false) {
+        match dhcp6_init(false, None) {
             Ok(fd) => unsafe { libc::close(fd); },
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
             Err(err) => panic!("dhcp6_init failed unexpectedly: {err}"),
+        }
+    }
+
+    /// `--bind-vrf`: the DHCPv6 socket is bound to the device before
+    /// `bind()`, so an unknown device fails even without the privilege for 547.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dhcp6_init_binds_to_the_device_first() {
+        match dhcp6_init(false, Some("cgtr-test-nodev")) {
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {} // no IPv6
+            Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}"),
+            Ok(fd) => {
+                unsafe { libc::close(fd); }
+                panic!("an unknown device must fail");
+            }
         }
     }
 

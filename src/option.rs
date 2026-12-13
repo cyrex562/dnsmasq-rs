@@ -1757,6 +1757,21 @@ fn apply_line(daemon: &mut Daemon, cl: &ConfigLine) -> Result<(), ConfigError> {
             daemon.dynamic_dirs.push(make_dynamic_dir(v, DynDirFlags::NETWORKS));
         }
 
+        // ── bind-vrf (no upstream counterpart) ──────────────────────────────
+        // Bind every DNS and DHCP listening socket to one device
+        // (`SO_BINDTODEVICE`), normally a Linux VRF the served interfaces
+        // are enslaved to. Single-valued: the last one wins.
+        "bind-vrf" => {
+            let v = require_value("bind-vrf")?;
+            if !valid_device_name(v) {
+                return Err(invalid_value_for(
+                    cl, "bind-vrf", v,
+                    "expected a network device name (1-15 bytes, no '/', ':' or whitespace)",
+                ));
+            }
+            daemon.bind_vrf = Some(v.to_string());
+        }
+
         // ── conf-dir (recursive config loading) ────────────────────────────
         "conf-dir" => {
             let v = require_value("conf-dir")?;
@@ -2774,6 +2789,17 @@ fn parse_synth_domain(daemon: &mut Daemon, v: &str, cl: &ConfigLine) -> Result<(
 /// silently drop over-long bridge aliases exactly as upstream does
 /// (`option.c:3673-3706`: `strlen(arg) <= IF_NAMESIZE - 1`).
 const BRIDGE_IF_NAMESIZE: usize = 16;
+
+/// A name the Linux kernel accepts for a network device (`dev_valid_name()`):
+/// 1 to `IF_NAMESIZE - 1` bytes, not `.` or `..`, no `/`, `:`, NUL or
+/// whitespace (C `isspace`, so vertical tab too).
+fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < BRIDGE_IF_NAMESIZE
+        && name != "."
+        && name != ".."
+        && !name.bytes().any(|b| matches!(b, b'/' | b':' | 0 | 0x0b) || b.is_ascii_whitespace())
+}
 
 /// `bridge-interface=<iface>,<alias>[,<alias>...]`.  Port of `option.c:3673`.
 fn parse_bridge_interface(daemon: &mut Daemon, v: &str, cl: &ConfigLine) -> Result<(), ConfigError> {
@@ -7009,6 +7035,45 @@ mod tests {
         assert_eq!(d.dynamic_dirs.len(), 1);
         assert_eq!(d.dynamic_dirs[0].dname, "/etc/dnsmasq-rs/networks.d");
         assert!(d.dynamic_dirs[0].flags.contains(DynDirFlags::NETWORKS));
+    }
+
+    #[test]
+    fn apply_bind_vrf_records_the_device() {
+        let mut d = Daemon::default();
+        let lines = parse_config_text("bind-vrf=cgtr-k29001", "test").unwrap();
+        apply_config(&mut d, &lines).unwrap();
+        assert_eq!(d.bind_vrf.as_deref(), Some("cgtr-k29001"));
+    }
+
+    #[test]
+    fn apply_bind_vrf_takes_the_last_value() {
+        let mut d = Daemon::default();
+        let lines = parse_config_text("bind-vrf=vrf-a\nbind-vrf=vrf-b", "test").unwrap();
+        apply_config(&mut d, &lines).unwrap();
+        assert_eq!(d.bind_vrf.as_deref(), Some("vrf-b"));
+    }
+
+    #[test]
+    fn apply_bind_vrf_accepts_a_fifteen_byte_name() {
+        let mut d = Daemon::default();
+        let lines = parse_config_text("bind-vrf=cgtr-k16777215", "test").unwrap();
+        apply_config(&mut d, &lines).unwrap();
+        assert_eq!(d.bind_vrf.as_deref(), Some("cgtr-k16777215"));
+        let lines = parse_config_text("bind-vrf=abcdefghijklmno", "test").unwrap();
+        apply_config(&mut d, &lines).unwrap();
+        assert_eq!(d.bind_vrf.as_deref(), Some("abcdefghijklmno"));
+    }
+
+    #[test]
+    fn apply_bind_vrf_rejects_invalid_device_names() {
+        for bad in ["bind-vrf", "bind-vrf=", "bind-vrf=abcdefghijklmnop", "bind-vrf=a/b",
+                    "bind-vrf=a:b", "bind-vrf=a b", "bind-vrf=.", "bind-vrf=..", "bind-vrf=a\tb"] {
+            let mut d = Daemon::default();
+            let Ok(lines) = parse_config_text(bad, "test") else { continue };
+            let err = apply_config(&mut d, &lines);
+            assert!(err.is_err(), "{bad:?} must be refused");
+            assert!(d.bind_vrf.is_none(), "{bad:?} must not set bind_vrf");
+        }
     }
 
     #[test]
