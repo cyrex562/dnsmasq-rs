@@ -118,6 +118,12 @@ pub struct Daemon {
     pub if_except:     Vec<Iname>,
     pub dhcp_except:   Vec<Iname>,
     pub auth_peers:    Vec<Iname>,
+    /// `--bind-vrf=<device>` (dnsmasq-rs extension, no upstream counterpart):
+    /// every DNS and DHCP listening socket is bound to this device with
+    /// `SO_BINDTODEVICE`, so a daemon serving interfaces enslaved to a Linux
+    /// VRF receives their traffic without the host-wide `*_l3mdev_accept`
+    /// sysctls.
+    pub bind_vrf:      Option<String>,
     pub auth_interfaces: Vec<Iname>,
     pub tftp_interfaces: Vec<Iname>,
     pub interface_addrs: Vec<Addrlist>,
@@ -463,6 +469,7 @@ impl Default for Daemon {
             if_except: vec![],
             dhcp_except: vec![],
             auth_peers: vec![],
+            bind_vrf: None,
             auth_interfaces: vec![],
             tftp_interfaces: vec![],
             interface_addrs: vec![],

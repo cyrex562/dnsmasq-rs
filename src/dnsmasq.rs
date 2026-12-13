@@ -609,6 +609,8 @@ pub enum RunResult {
 struct DhcpDaemonRuntime {
     bind_addr: SocketAddr,
     bind_interface: Option<String>,
+    /// [`dhcp_bind_device`] of `bind_interface` and `--bind-vrf`.
+    bind_device: Option<DhcpBindDevice>,
     server: DhcpServerConfig,
     loop_opts: crate::dhcp::DhcpLoopOptions,
 }
@@ -1028,6 +1030,34 @@ fn first_bind_interface(daemon: &Daemon) -> Option<String> {
         .cloned()
 }
 
+/// The device the DHCPv4 socket is bound to with `SO_BINDTODEVICE`: the
+/// single `--interface` when there is one, else the `--bind-vrf` device.
+///
+/// The interface wins because a socket bound to an interface enslaved to a
+/// VRF still receives that interface's traffic (the kernel matches the
+/// socket's device against the ingress slave as well as the VRF), and
+/// because two `--bind-interfaces` instances serving two networks of one VRF
+/// share port 67 with `SO_REUSEPORT`: bound to the same VRF device they would
+/// form one reuseport group and the kernel would hand each request to either.
+#[cfg(feature = "dhcp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DhcpBindDevice {
+    /// The single `--interface` (upstream's `whichdevice()`); a failure is
+    /// tolerated as upstream does.
+    Interface(String),
+    /// `--bind-vrf` (dnsmasq-rs extension); a failure is fatal.
+    Vrf(String),
+}
+
+#[cfg(feature = "dhcp")]
+fn dhcp_bind_device(interface: Option<&str>, bind_vrf: Option<&str>) -> Option<DhcpBindDevice> {
+    match (interface, bind_vrf) {
+        (Some(i), _) => Some(DhcpBindDevice::Interface(i.to_string())),
+        (None, Some(v)) => Some(DhcpBindDevice::Vrf(v.to_string())),
+        (None, None) => None,
+    }
+}
+
 #[cfg(feature = "dhcp")]
 fn daemon_dhcp_runtime(daemon: &Daemon) -> Option<DhcpDaemonRuntime> {
     let ctx = daemon.dhcp.first()?;
@@ -1061,6 +1091,7 @@ fn daemon_dhcp_runtime(daemon: &Daemon) -> Option<DhcpDaemonRuntime> {
 
     Some(DhcpDaemonRuntime {
         bind_addr: SocketAddr::from((bind_ip, server_port)),
+        bind_device: dhcp_bind_device(bind_interface.as_deref(), daemon.bind_vrf.as_deref()),
         bind_interface,
         server: DhcpServerConfig {
             pool_start: ctx.start,
@@ -1415,6 +1446,9 @@ fn bind_dns_listeners(
     }
 
     let port = daemon.port;
+    // `--bind-vrf` (dnsmasq-rs extension): every listener, including those
+    // `--bind-dynamic` adds later (the filter carries the device to them).
+    let bind_vrf = daemon.bind_vrf.as_deref();
     // Only UDP: there is no TCP DNS serving loop yet, and binding a listening
     // TCP socket nothing accepts would open a port that swallows connections.
     let kinds = ListenerKinds::UDP_ONLY;
@@ -1433,7 +1467,7 @@ fn bind_dns_listeners(
     }
 
     if !nowild && !cleverbind {
-        let listeners = network::create_wildcard_listeners_checked(port, kinds)
+        let listeners = network::create_wildcard_listeners_checked(port, kinds, bind_vrf)
             .map_err(|e| DnsmasqError::Bind(format!("0.0.0.0:{port}"), e.to_string()))?;
         if listeners.is_empty() {
             return Err(DnsmasqError::Bind(
@@ -1448,7 +1482,8 @@ fn bind_dns_listeners(
         }
         let filter = network::ArrivalFilter::new(
             check, allowed_cfg, enumerated.interfaces, cleverbind,
-        );
+        )
+        .with_bind_device(daemon.bind_vrf.clone());
         return Ok((adopt_dns_listeners(listeners, nowild)?, Some(filter)));
     }
 
@@ -1494,7 +1529,7 @@ fn bind_dns_listeners(
 
     let mut listeners = Vec::new();
     network::create_bound_listeners_checked(
-        &mut listeners, &iface_addrs, kinds, nowild, cleverbind,
+        &mut listeners, &iface_addrs, kinds, nowild, cleverbind, bind_vrf,
     )
     .map_err(|e| DnsmasqError::Bind(format!("port {port}"), e.to_string()))?;
 
@@ -1507,7 +1542,7 @@ fn bind_dns_listeners(
         if network::find_listener(&mut listeners, sock_addr).is_some() {
             continue;
         }
-        match network::create_listeners_checked(sock_addr, kinds, nowild, cleverbind) {
+        match network::create_listeners_checked(sock_addr, kinds, nowild, cleverbind, bind_vrf) {
             Ok(Some(l)) => listeners.push(l),
             Ok(None) if cleverbind => {
                 tracing::warn!("cannot bind {sock_addr} yet; --bind-dynamic will retry");
@@ -1545,7 +1580,8 @@ fn bind_dns_listeners(
         check, allowed_cfg,
         enumerated.interfaces.into_iter().filter(|i| !i.dad).collect(),
         cleverbind,
-    );
+    )
+    .with_bind_device(daemon.bind_vrf.clone());
     Ok((adopt_dns_listeners(listeners, nowild)?, Some(filter)))
 }
 
@@ -1576,7 +1612,7 @@ fn bind_tftp_listeners(daemon: &Daemon) -> Result<Vec<BoundTftpSocket>, DnsmasqE
         .map_err(|e| DnsmasqError::BadNet(format!("failed to find list of interfaces: {e}")))?;
 
     let listeners = if !nowild && !cleverbind {
-        network::create_wildcard_listeners_checked(69, kinds)
+        network::create_wildcard_listeners_checked(69, kinds, daemon.bind_vrf.as_deref())
             .map_err(|e| DnsmasqError::Bind("0.0.0.0:69".to_string(), e.to_string()))?
     } else {
         let iface_addrs: Vec<(SocketAddr, String)> = enumerated
@@ -1586,7 +1622,7 @@ fn bind_tftp_listeners(daemon: &Daemon) -> Result<Vec<BoundTftpSocket>, DnsmasqE
             .map(|i| (i.listen_addr(69), i.name.clone()))
             .collect();
         let mut listeners = Vec::new();
-        network::create_bound_listeners_checked(&mut listeners, &iface_addrs, kinds, nowild, cleverbind)
+        network::create_bound_listeners_checked(&mut listeners, &iface_addrs, kinds, nowild, cleverbind, daemon.bind_vrf.as_deref())
             .map_err(|e| DnsmasqError::Bind("port 69".to_string(), e.to_string()))?;
         listeners
     };
@@ -1627,9 +1663,21 @@ fn adopt_tftp_listeners(
 /// `bind()`. Without them a second instance, or any other DHCP server on the
 /// host, makes this bind fail with `EADDRINUSE`.
 #[cfg(feature = "dhcp")]
-pub(crate) fn bind_dhcp4_socket(addr: SocketAddr, reuse: bool) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_dhcp4_socket(
+    addr: SocketAddr,
+    reuse: bool,
+    vrf: Option<&str>,
+) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    // `--bind-vrf`: before `bind()`, as in `network::make_sock` (a
+    // `--listen-address` in the VRF is only local in the VRF's table).
+    #[cfg(unix)]
+    if let Some(dev) = vrf {
+        crate::network::bind_to_device(&sock, dev)?;
+    }
+    #[cfg(not(unix))]
+    let _ = vrf;
     if reuse {
         #[cfg(unix)]
         if let Err(e) = sock.set_reuse_port(true) {
@@ -1678,7 +1726,11 @@ pub fn bind_listeners(daemon: &Daemon) -> Result<Listeners, DnsmasqError> {
             let addr = runtime.bind_addr;
             let reuse = daemon.option_bool(crate::types::constants::OPT_NOWILD)
                 || daemon.option_bool(crate::types::constants::OPT_CLEVERBIND);
-            let sock = bind_dhcp4_socket(addr, reuse)
+            let vrf = match &runtime.bind_device {
+                Some(DhcpBindDevice::Vrf(v)) => Some(v.as_str()),
+                _ => None,
+            };
+            let sock = bind_dhcp4_socket(addr, reuse, vrf)
                 .map_err(|e| DnsmasqError::Bind(addr.to_string(), e.to_string()))?;
             sock.set_nonblocking(true)?;
             // Upstream sets SO_BROADCAST unconditionally on this socket
@@ -1689,8 +1741,8 @@ pub fn bind_listeners(daemon: &Daemon) -> Result<Listeners, DnsmasqError> {
             sock.set_broadcast(true)
                 .map_err(|e| DnsmasqError::Bind(addr.to_string(), e.to_string()))?;
             #[cfg(target_os = "linux")]
-            if let Some(device) = runtime.bind_interface.as_deref() {
-                bind_dhcp_socket_to_device(&sock, device)?;
+            if let Some(DhcpBindDevice::Interface(iface)) = &runtime.bind_device {
+                bind_dhcp_socket_to_device(&sock, iface)?;
             }
             // Best-effort: enables per-datagram arrival-interface metadata
             // (`run_dhcp_loop` reads it via `recv_with_dest`/`IP_PKTINFO` to
@@ -1722,7 +1774,7 @@ pub fn bind_listeners(daemon: &Daemon) -> Result<Listeners, DnsmasqError> {
     let dhcp6 = if !daemon.dhcp6.is_empty() {
         use std::os::unix::io::FromRawFd;
         let nowild = daemon.option_bool(crate::types::constants::OPT_NOWILD);
-        let fd = crate::dhcp6::dhcp6_init(nowild)
+        let fd = crate::dhcp6::dhcp6_init(nowild, daemon.bind_vrf.as_deref())
             .map_err(|e| DnsmasqError::Bind("[::]:547".to_string(), e.to_string()))?;
         Some(unsafe { std::net::UdpSocket::from_raw_fd(fd) })
     } else {
@@ -1773,7 +1825,7 @@ async fn adopt_or_bind_dhcp6(
         #[cfg(unix)]
         None => {
             use std::os::unix::io::FromRawFd;
-            let fd = crate::dhcp6::dhcp6_init(false)?;
+            let fd = crate::dhcp6::dhcp6_init(false, None)?;
             let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
             tokio::net::UdpSocket::from_std(std_sock)
         }
@@ -2288,11 +2340,24 @@ async fn spawn_dhcp_task(
     // the SO_BINDTODEVICE while the process is still privileged.
     #[cfg(target_os = "linux")]
     if !already_bound {
-        if let Some(device) = dhcp_runtime.bind_interface.as_deref() {
-            if let Err(e) = bind_dhcp_socket_to_device(dhcp_sock.as_ref(), device) {
-                tracing::error!("failed to bind DHCP socket to interface {device}: {e}");
-                return Err(());
+        match &dhcp_runtime.bind_device {
+            Some(DhcpBindDevice::Interface(device)) => {
+                if let Err(e) = bind_dhcp_socket_to_device(dhcp_sock.as_ref(), device) {
+                    tracing::error!("failed to bind DHCP socket to interface {device}: {e}");
+                    return Err(());
+                }
             }
+            // Binding 0.0.0.0 needs no VRF table lookup, so after `bind()` is
+            // fine on this fallback path.
+            Some(DhcpBindDevice::Vrf(device)) => {
+                if let Err(e) = socket2::SockRef::from(dhcp_sock.as_ref())
+                    .bind_device(Some(device.as_bytes()))
+                {
+                    tracing::error!("failed to bind DHCP socket to --bind-vrf {device}: {e}");
+                    return Err(());
+                }
+            }
+            None => {}
         }
     }
     let lease_db = match dhcp_runtime.server.lease_file.as_deref() {
@@ -4360,6 +4425,76 @@ mod tests {
         assert!(matches!(err, DnsmasqError::Bind(..)), "unexpected error: {err}");
     }
 
+    /// `--bind-vrf` (dnsmasq-rs extension): every DNS socket is bound to the
+    /// device, and so is a listener `--bind-dynamic` adds later (via the filter).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_listeners_binds_every_dns_socket_to_bind_vrf() {
+        let daemon = Daemon { port: 0, bind_vrf: Some("lo".to_string()), ..Default::default() };
+        let listeners = match bind_listeners(&daemon) {
+            Ok(l) => l,
+            Err(DnsmasqError::Bind(_, e)) if e.contains("ermission") => return,
+            Err(e) => panic!("bind_listeners with bind_vrf=lo: {e}"),
+        };
+        assert!(!listeners.dns.is_empty());
+        for d in &listeners.dns {
+            let dev = socket2::SockRef::from(&d.sock).device().unwrap();
+            assert_eq!(dev.as_deref(), Some(&b"lo"[..]), "{}", d.addr);
+        }
+        let filter = listeners.arrival_filter.as_ref().expect("an arrival filter");
+        assert_eq!(filter.bind_device(), Some("lo"));
+    }
+
+    #[test]
+    fn bind_listeners_refuses_an_unknown_bind_vrf() {
+        let daemon = Daemon {
+            port: 0, bind_vrf: Some("cgtr-test-nodev".to_string()), ..Default::default()
+        };
+        let err = bind_listeners(&daemon).unwrap_err();
+        assert!(matches!(err, DnsmasqError::Bind(..)), "unexpected error: {err}");
+    }
+
+    /// Without an `--interface` to bind DHCP to, `--bind-vrf` binds the DHCP
+    /// socket to the VRF device.
+    #[cfg(all(feature = "dhcp", target_os = "linux"))]
+    #[test]
+    fn bind_listeners_binds_the_dhcp_socket_to_bind_vrf() {
+        let mut daemon = Daemon { port: 0, bind_vrf: Some("lo".to_string()), ..Default::default() };
+        daemon.dhcp.push(test_dhcp_context());
+        daemon.dhcp_server_port = 1167;
+        daemon.dhcp_client_port = 1168;
+        let listeners = match bind_listeners(&daemon) {
+            Ok(l) => l,
+            Err(DnsmasqError::Bind(_, e)) if e.contains("ermission") => return,
+            Err(e) => panic!("bind_listeners with bind_vrf=lo: {e}"),
+        };
+        let dhcp = listeners.dhcp.expect("a dhcp-range should produce a bound socket");
+        let dev = socket2::SockRef::from(&dhcp).device().unwrap();
+        assert_eq!(dev.as_deref(), Some(&b"lo"[..]));
+    }
+
+    /// Which device the DHCPv4 socket is bound to: the single `--interface`
+    /// wins (an interface enslaved to the VRF receives that VRF's traffic,
+    /// and two instances in one VRF must not share a SO_REUSEPORT group);
+    /// `--bind-vrf` only when there is none.
+    #[cfg(feature = "dhcp")]
+    #[test]
+    fn dhcp_bind_device_prefers_the_interface_over_bind_vrf() {
+        assert_eq!(dhcp_bind_device(None, None), None);
+        assert_eq!(
+            dhcp_bind_device(Some("br0"), Some("vrf0")),
+            Some(DhcpBindDevice::Interface("br0".to_string()))
+        );
+        assert_eq!(
+            dhcp_bind_device(Some("br0"), None),
+            Some(DhcpBindDevice::Interface("br0".to_string()))
+        );
+        assert_eq!(
+            dhcp_bind_device(None, Some("vrf0")),
+            Some(DhcpBindDevice::Vrf("vrf0".to_string()))
+        );
+    }
+
     /// The lease file is opened (and created) by `bind_listeners`, i.e.
     /// before the privilege drop, like upstream's lease.c:208 — and not with
     /// --leasefile-ro.
@@ -4418,14 +4553,14 @@ mod tests {
     #[cfg(feature = "dhcp")]
     #[test]
     fn bind_dhcp4_socket_shares_the_port_only_with_reuse() {
-        let first = bind_dhcp4_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        let first = bind_dhcp4_socket("127.0.0.1:0".parse().unwrap(), true, None).unwrap();
         let addr = first.local_addr().unwrap();
-        let second = bind_dhcp4_socket(addr, true);
+        let second = bind_dhcp4_socket(addr, true, None);
         assert!(second.is_ok(), "a second reuse socket must bind {addr}: {:?}", second.err());
 
-        let plain = bind_dhcp4_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let plain = bind_dhcp4_socket("127.0.0.1:0".parse().unwrap(), false, None).unwrap();
         let plain_addr = plain.local_addr().unwrap();
-        let err = bind_dhcp4_socket(plain_addr, false).unwrap_err();
+        let err = bind_dhcp4_socket(plain_addr, false, None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "without reuse the port stays exclusive");
     }
 

@@ -3027,7 +3027,7 @@ fn run_periodic_cleanup(
     if let Some(f) = filter.as_mut() {
         let (added, removed) = f.refresh_dynamic(port);
         if !added.is_empty() || !removed.is_empty() {
-            apply_dynamic_listener_diff(listeners, added, removed);
+            apply_dynamic_listener_diff(listeners, added, removed, f.bind_device());
             if listeners.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
@@ -3078,10 +3078,12 @@ fn apply_dynamic_listener_diff(
     listeners: &mut Vec<DnsListener>,
     added:     Vec<SocketAddr>,
     removed:   Vec<SocketAddr>,
+    device:    Option<&str>,
 ) {
     for addr in added {
         match crate::network::create_listeners_checked(
             addr, crate::network::ListenerKinds::UDP_ONLY, /*nowild=*/false, /*cleverbind=*/true,
+            device,
         ) {
             Ok(Some(l)) => match crate::network::listener_take_udp(l) {
                 Ok((std_sock, bound)) => match tokio::net::UdpSocket::from_std(std_sock) {
@@ -5711,9 +5713,26 @@ mod tests {
         let mut listeners = vec![loopback_listener().await];
         let added: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        apply_dynamic_listener_diff(&mut listeners, vec![added], Vec::new());
+        apply_dynamic_listener_diff(&mut listeners, vec![added], Vec::new(), None);
 
         assert_eq!(listeners.len(), 2, "a listener must be bound for the new address");
+    }
+
+    /// `--bind-dynamic` with `--bind-vrf`: a listener bound later, for an
+    /// address that appeared after startup, goes into the VRF like the rest.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn apply_dynamic_listener_diff_binds_added_addresses_to_the_device() {
+        let mut listeners = vec![loopback_listener().await];
+        let added: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        apply_dynamic_listener_diff(&mut listeners, vec![added], Vec::new(), Some("lo"));
+
+        if listeners.len() == 1 {
+            return; // EPERM: kernel older than 5.7 (unprivileged SO_BINDTODEVICE)
+        }
+        let dev = socket2::SockRef::from(listeners[1].sock.as_ref()).device().unwrap();
+        assert_eq!(dev.as_deref(), Some(&b"lo"[..]));
     }
 
     /// An interface address that disappeared must have its listener released —
@@ -5726,7 +5745,7 @@ mod tests {
         let doomed_addr = doomed.sock.local_addr().unwrap();
         let mut listeners = vec![survivor, doomed];
 
-        apply_dynamic_listener_diff(&mut listeners, Vec::new(), vec![doomed_addr]);
+        apply_dynamic_listener_diff(&mut listeners, Vec::new(), vec![doomed_addr], None);
 
         assert_eq!(listeners.len(), 1, "the removed address's listener must be dropped");
         assert_eq!(listeners[0].sock.local_addr().unwrap(), survivor_addr);
@@ -5741,7 +5760,7 @@ mod tests {
         let only_addr = only.sock.local_addr().unwrap();
         let mut listeners = vec![only];
 
-        apply_dynamic_listener_diff(&mut listeners, Vec::new(), vec![only_addr]);
+        apply_dynamic_listener_diff(&mut listeners, Vec::new(), vec![only_addr], None);
 
         assert_eq!(listeners.len(), 1, "must refuse to drop the last listener");
     }

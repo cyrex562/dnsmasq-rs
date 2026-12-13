@@ -1261,6 +1261,7 @@ pub fn make_sock(
     addr: std::net::SocketAddr,
     kind: SockType,
     nowild: bool,
+    device: Option<&str>,
 ) -> std::io::Result<std::os::unix::io::RawFd> {
     use std::io;
     use std::os::unix::io::{AsRawFd, IntoRawFd};
@@ -1317,6 +1318,15 @@ pub fn make_sock(
         }
     }
 
+    // `--bind-vrf` (dnsmasq-rs extension): before `bind()`, because an
+    // address on an interface enslaved to a VRF is local only in the VRF's
+    // table, which the kernel consults for `bind()` only once the socket is
+    // bound to the VRF.  Unlike upstream's DHCP `bindtodevice()`, a failure
+    // is fatal: a socket left in the default VRF would never see its traffic.
+    if let Some(dev) = device {
+        bind_to_device(&sock, dev)?;
+    }
+
     sock.bind(&addr.into())?;
 
     match kind {
@@ -1360,12 +1370,30 @@ pub fn make_sock(
     Ok(sock.into_raw_fd())
 }
 
+/// Bind `sock` to the network device `device` with `SO_BINDTODEVICE`
+/// (`--bind-vrf`).  Every error is returned, `EPERM` included.
+#[cfg(target_os = "linux")]
+pub fn bind_to_device(sock: &socket2::Socket, device: &str) -> std::io::Result<()> {
+    sock.bind_device(Some(device.as_bytes()))
+}
+
+/// Non-Linux stub: there is no `SO_BINDTODEVICE`, so `--bind-vrf` cannot be
+/// honoured and is refused rather than ignored.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn bind_to_device(_sock: &socket2::Socket, _device: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "--bind-vrf needs SO_BINDTODEVICE (Linux only)",
+    ))
+}
+
 /// Non-Unix stub.
 #[cfg(not(unix))]
 pub fn make_sock(
     _addr: std::net::SocketAddr,
     _kind: SockType,
     _nowild: bool,
+    _device: Option<&str>,
 ) -> std::io::Result<i32> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -1510,7 +1538,7 @@ pub fn create_listeners(
         if !want {
             return None;
         }
-        make_sock(addr, kind, nowild).ok().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        make_sock(addr, kind, nowild, None).ok().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
     };
 
     let udp_fd = open(kinds.udp, addr, SockType::Udp);
@@ -1596,6 +1624,7 @@ pub fn create_listeners_checked(
     kinds:      ListenerKinds,
     nowild:     bool,
     cleverbind: bool,
+    device:     Option<&str>,
 ) -> std::io::Result<Option<Listener>> {
     use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -1603,7 +1632,7 @@ pub fn create_listeners_checked(
         if !want {
             return Ok(None);
         }
-        match make_sock(addr, kind, nowild) {
+        match make_sock(addr, kind, nowild, device) {
             // Safety: `make_sock` just returned this fd and hands us sole ownership.
             Ok(fd) => Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
             Err(e) if family_unsupported(&e) => Ok(None),
@@ -1642,6 +1671,7 @@ pub fn create_listeners_checked(
     _kinds: ListenerKinds,
     _nowild: bool,
     _cleverbind: bool,
+    _device: Option<&str>,
 ) -> std::io::Result<Option<Listener>> {
     Ok(None)
 }
@@ -1656,7 +1686,7 @@ pub fn create_listeners_checked(
 /// `--interface`/`--listen-address` still be enforced without a per-address
 /// bind (see [`ArrivalFilter`]).
 pub fn create_wildcard_listeners(port: u16, kinds: ListenerKinds) -> Vec<Listener> {
-    create_wildcard_listeners_checked(port, kinds).unwrap_or_default()
+    create_wildcard_listeners_checked(port, kinds, None).unwrap_or_default()
 }
 
 /// [`create_wildcard_listeners`], failing loudly when a wildcard address could
@@ -1668,6 +1698,7 @@ pub fn create_wildcard_listeners(port: u16, kinds: ListenerKinds) -> Vec<Listene
 pub fn create_wildcard_listeners_checked(
     port: u16,
     kinds: ListenerKinds,
+    device: Option<&str>,
 ) -> std::io::Result<Vec<Listener>> {
     let mut out = Vec::new();
     let addrs: &[std::net::SocketAddr] = &[
@@ -1678,7 +1709,7 @@ pub fn create_wildcard_listeners_checked(
     ];
     for &addr in addrs {
         if let Some(l) =
-            create_listeners_checked(addr, kinds, /*nowild=*/false, /*cleverbind=*/false)?
+            create_listeners_checked(addr, kinds, /*nowild=*/false, /*cleverbind=*/false, device)?
         {
             out.push(l);
         }
@@ -1713,7 +1744,7 @@ pub fn create_bound_listeners(
     nowild: bool,
 ) -> usize {
     create_bound_listeners_checked(
-        listeners, iface_addrs, kinds, nowild, /*cleverbind=*/true,
+        listeners, iface_addrs, kinds, nowild, /*cleverbind=*/true, None,
     )
     .unwrap_or(0)
 }
@@ -1733,6 +1764,7 @@ pub fn create_bound_listeners_checked(
     kinds: ListenerKinds,
     nowild: bool,
     cleverbind: bool,
+    device: Option<&str>,
 ) -> std::io::Result<usize> {
     let mut created = 0;
     for &(addr, ref name) in iface_addrs {
@@ -1741,7 +1773,7 @@ pub fn create_bound_listeners_checked(
             existing.used += 1;
             continue;
         }
-        if let Some(mut l) = create_listeners_checked(addr, kinds, nowild, cleverbind)? {
+        if let Some(mut l) = create_listeners_checked(addr, kinds, nowild, cleverbind, device)? {
             l.iface = Some(name.clone());
             listeners.push(l);
             created += 1;
@@ -2243,6 +2275,9 @@ pub struct ArrivalFilter {
     /// `--bind-dynamic`: upstream skips the re-enumeration retry in this mode
     /// because netlink already keeps the interface list current.
     cleverbind: bool,
+    /// `--bind-vrf` (dnsmasq-rs extension): the device every listener is
+    /// bound to, carried here so `--bind-dynamic`'s later binds use it too.
+    bind_device: Option<String>,
 }
 
 impl ArrivalFilter {
@@ -2253,7 +2288,18 @@ impl ArrivalFilter {
         interfaces: Vec<IfaceRecord>,
         cleverbind: bool,
     ) -> Self {
-        Self { check, allowed, interfaces, cleverbind }
+        Self { check, allowed, interfaces, cleverbind, bind_device: None }
+    }
+
+    /// Record the `--bind-vrf` device for listeners bound after startup.
+    pub fn with_bind_device(mut self, device: Option<String>) -> Self {
+        self.bind_device = device;
+        self
+    }
+
+    /// The `--bind-vrf` device, if any.
+    pub fn bind_device(&self) -> Option<&str> {
+        self.bind_device.as_deref()
     }
 
     /// True when no filtering is configured, so every datagram is accepted and
@@ -3315,7 +3361,7 @@ mod tests {
     #[test]
     fn join_dhcp6_multicast_on_loopback_succeeds() {
         let addr: std::net::SocketAddr = "[::]:0".parse().unwrap();
-        let fd = match make_sock(addr, SockType::Udp, true) {
+        let fd = match make_sock(addr, SockType::Udp, true, None) {
             Ok(fd) => fd,
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
             Err(e) => panic!("make_sock UDP6 failed: {e}"),
@@ -3346,7 +3392,7 @@ mod tests {
     #[test]
     fn make_sock_udp_creates_socket() {
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let fd = make_sock(addr, SockType::Udp, true).expect("make_sock UDP failed");
+        let fd = make_sock(addr, SockType::Udp, true, None).expect("make_sock UDP failed");
         assert!(fd >= 0);
         unsafe { libc::close(fd); }
     }
@@ -3355,7 +3401,7 @@ mod tests {
     #[test]
     fn make_sock_tcp_creates_socket() {
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let fd = make_sock(addr, SockType::Tcp, true).expect("make_sock TCP failed");
+        let fd = make_sock(addr, SockType::Tcp, true, None).expect("make_sock TCP failed");
         assert!(fd >= 0);
         unsafe { libc::close(fd); }
     }
@@ -3365,7 +3411,7 @@ mod tests {
     fn make_sock_ipv6_creates_socket() {
         let addr: std::net::SocketAddr = "[::1]:0".parse().unwrap();
         // IPv6 may not be available in all CI environments; treat EAFNOSUPPORT as skip.
-        match make_sock(addr, SockType::Udp, true) {
+        match make_sock(addr, SockType::Udp, true, None) {
             Ok(fd) => { assert!(fd >= 0); unsafe { libc::close(fd); } }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
             Err(e) => panic!("unexpected error: {e}"),
@@ -3417,14 +3463,14 @@ mod tests {
         }
 
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let Ok(wild) = make_sock(addr, SockType::Udp, /*nowild=*/false) else { return };
+        let Ok(wild) = make_sock(addr, SockType::Udp, /*nowild=*/false, None) else { return };
         assert_ne!(
             pktinfo_enabled(wild), 0,
             "IP_PKTINFO must be requested when --bind-interfaces is not set"
         );
         unsafe { libc::close(wild) };
 
-        let Ok(bound) = make_sock(addr, SockType::Udp, /*nowild=*/true) else { return };
+        let Ok(bound) = make_sock(addr, SockType::Udp, /*nowild=*/true, None) else { return };
         assert_eq!(
             pktinfo_enabled(bound), 0,
             "--bind-interfaces suppresses IP_PKTINFO (network.c:962-966)"
@@ -3449,7 +3495,7 @@ mod tests {
             "fe80::1".parse().unwrap(), 0, 0, /*scope_id=*/0,
         ));
         let result = create_listeners_checked(
-            addr, ListenerKinds::UDP_ONLY, /*nowild=*/true, /*cleverbind=*/false,
+            addr, ListenerKinds::UDP_ONLY, /*nowild=*/true, /*cleverbind=*/false, None,
         );
         match result {
             Err(_) => {}
@@ -3458,6 +3504,103 @@ mod tests {
             }
             Ok(None) => panic!("a bind() failure was silently swallowed as Ok(None)"),
         }
+    }
+
+    /// The device a socket is bound to with `SO_BINDTODEVICE`, if any.
+    #[cfg(target_os = "linux")]
+    fn bound_device(fd: &impl std::os::fd::AsFd) -> Option<String> {
+        socket2::SockRef::from(fd)
+            .device()
+            .expect("getsockopt(SO_BINDTODEVICE)")
+            .map(|d| String::from_utf8(d).expect("device name is UTF-8"))
+    }
+
+    /// `--bind-vrf` (dnsmasq-rs extension): the device is set before
+    /// `bind()`, since an address in a VRF is only local in the VRF's table.
+    /// Unprivileged `SO_BINDTODEVICE` on a fresh socket needs Linux >= 5.7; an
+    /// older kernel's EPERM skips the test rather than failing it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn make_sock_binds_the_socket_to_the_device() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for kind in [SockType::Udp, SockType::Tcp] {
+            let fd = match make_sock(addr, kind, true, Some("lo")) {
+                Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+                Err(e) => panic!("make_sock {kind:?} on lo failed: {e}"),
+            };
+            assert_eq!(bound_device(&fd).as_deref(), Some("lo"), "{kind:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn make_sock_without_a_device_leaves_the_socket_unbound() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let fd = unsafe { OwnedFd::from_raw_fd(make_sock(addr, SockType::Udp, true, None).unwrap()) };
+        assert_eq!(bound_device(&fd), None);
+    }
+
+    /// A device that does not exist is a startup error, never a socket that
+    /// silently listens in the wrong VRF.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn make_sock_fails_on_an_unknown_device() {
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let err = make_sock(addr, SockType::Udp, true, Some("cgtr-test-nodev"))
+            .expect_err("an unknown device must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+        let err = create_listeners_checked(
+            addr, ListenerKinds::UDP_ONLY, true, /*cleverbind=*/true, Some("cgtr-test-nodev"),
+        )
+        .expect_err("not even --bind-dynamic tolerates an unknown device");
+        assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_wildcard_listeners_checked_binds_every_socket_to_the_device() {
+        let listeners = match create_wildcard_listeners_checked(
+            0, ListenerKinds { udp: true, tcp: true, tftp: false }, Some("lo"),
+        ) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("wildcard listeners on lo: {e}"),
+        };
+        assert!(!listeners.is_empty());
+        for l in &listeners {
+            for fd in [l.udp_fd.as_ref(), l.tcp_fd.as_ref()].into_iter().flatten() {
+                assert_eq!(bound_device(fd).as_deref(), Some("lo"), "{}", l.addr);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_bound_listeners_checked_binds_every_socket_to_the_device() {
+        let mut listeners = Vec::new();
+        let addrs = vec![("127.0.0.1:0".parse().unwrap(), "lo".to_string())];
+        match create_bound_listeners_checked(
+            &mut listeners, &addrs, ListenerKinds::UDP_ONLY, true, false, Some("lo"),
+        ) {
+            Ok(n) => assert_eq!(n, 1),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bound listener on lo: {e}"),
+        }
+        let fd = listeners[0].udp_fd.as_ref().expect("a UDP socket");
+        assert_eq!(bound_device(fd).as_deref(), Some("lo"));
+    }
+
+    #[test]
+    fn arrival_filter_carries_the_bind_device() {
+        let f = ArrivalFilter::new(
+            IfaceCheckConfig::default(), IfaceAllowedConfig::default(), Vec::new(), true,
+        );
+        assert_eq!(f.bind_device(), None);
+        let f = f.with_bind_device(Some("cgtr-k29001".to_string()));
+        assert_eq!(f.bind_device(), Some("cgtr-k29001"));
     }
 
     /// Upstream copies the interface index into `sin6_scope_id`, but only for
