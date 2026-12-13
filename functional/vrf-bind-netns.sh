@@ -158,8 +158,8 @@ if start vrf; then
   r=$(dns "$C1" 10.240.1.1 nothing.net1.cgtr.internal)
   [[ $r == NXDOMAIN* ]] && pass "unknown name in the local zone: $r" || fail "unknown local name: $r"
   r=$(dns "$C1" 10.240.1.1 example.com)
-  [[ $r != TIMEOUT* && $r != NOERROR\ [0-9]* ]] && pass "outside name not forwarded: $r" \
-    || fail "outside name: $r"
+  [[ $r == "REFUSED " ]] && pass "outside name not forwarded: $r" \
+    || fail "outside name: $r (want REFUSED)"
   l=$(lease "$C1" cgtr-test-v1c)
   in_range "$l" 1 && pass "DHCP lease $l" || fail "DHCP lease '${l:-none}'"
 else
@@ -205,6 +205,25 @@ if start wild; then
   in_range "$l" 1 && pass "DHCP lease $l (socket bound to the VRF)" || fail "DHCP lease '${l:-none}'"
 else
   fail "wildcard daemon with bind-vrf did not start: $(tail -3 "$WORK/wild.log")"
+fi
+stop_all
+
+echo "== 6. bind-vrf with listen-address=<VRF address> and interface=: DHCP binds the address in the VRF"
+conf la 1 "listen-address=10.240.1.1" "bind-vrf=cgtr-test-k1"
+if start la; then
+  r=$(dns "$C1" 10.240.1.1 web.net1.cgtr.internal)
+  [[ $r == "NOERROR 10.240.1.50" ]] && pass "DNS on the listen-address ($r)" || fail "DNS on the listen-address: $r"
+  sk=$(in_s ss -Hulpn 'sport = :67')
+  [[ $sk == *"10.240.1.1%cgtr-test-br1:67"* ]] && pass "DHCP socket bound to 10.240.1.1 on cgtr-test-br1" \
+    || fail "DHCP socket: $sk"
+  # Not required: dnsmasq-rs binds the DHCP socket to the first IPv4
+  # listen-address (upstream always binds INADDR_ANY, dhcp.c make_fd), and a
+  # socket bound to a unicast address never sees the clients' broadcasts.
+  # That fails without a VRF too, with or without bind-vrf.
+  l=$(lease "$C1" cgtr-test-v1c)
+  echo "INFO: DHCP lease with listen-address: '${l:-none}' (pre-existing listen-address limitation, see above)"
+else
+  fail "daemon with listen-address in the VRF did not start: $(grep -v " INFO " "$WORK/la.log" | tail -n 2)"
 fi
 stop_all
 

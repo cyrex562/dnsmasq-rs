@@ -1041,18 +1041,22 @@ fn first_bind_interface(daemon: &Daemon) -> Option<String> {
 #[cfg(feature = "dhcp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DhcpBindDevice {
-    /// The single `--interface` (upstream's `whichdevice()`); a failure is
-    /// tolerated as upstream does.
+    /// The single `--interface` without `--bind-vrf` (upstream's
+    /// `whichdevice()`): bound after `bind()`, a failure is tolerated as
+    /// upstream does.
     Interface(String),
-    /// `--bind-vrf` (dnsmasq-rs extension); a failure is fatal.
-    Vrf(String),
+    /// Under `--bind-vrf` (dnsmasq-rs extension): the single `--interface`,
+    /// else the VRF device, bound *before* `bind()` (a `--listen-address` in
+    /// the VRF is only local in the VRF's table); a failure is fatal.
+    BeforeBind(String),
 }
 
 #[cfg(feature = "dhcp")]
 fn dhcp_bind_device(interface: Option<&str>, bind_vrf: Option<&str>) -> Option<DhcpBindDevice> {
     match (interface, bind_vrf) {
-        (Some(i), _) => Some(DhcpBindDevice::Interface(i.to_string())),
-        (None, Some(v)) => Some(DhcpBindDevice::Vrf(v.to_string())),
+        (Some(i), Some(_)) => Some(DhcpBindDevice::BeforeBind(i.to_string())),
+        (Some(i), None) => Some(DhcpBindDevice::Interface(i.to_string())),
+        (None, Some(v)) => Some(DhcpBindDevice::BeforeBind(v.to_string())),
         (None, None) => None,
     }
 }
@@ -1664,18 +1668,18 @@ fn adopt_tftp_listeners(
 pub(crate) fn bind_dhcp4_socket(
     addr: SocketAddr,
     reuse: bool,
-    vrf: Option<&str>,
+    device: Option<&str>,
 ) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     // `--bind-vrf`: before `bind()`, as in `network::make_sock` (a
     // `--listen-address` in the VRF is only local in the VRF's table).
     #[cfg(unix)]
-    if let Some(dev) = vrf {
+    if let Some(dev) = device {
         crate::network::bind_to_device(&sock, dev)?;
     }
     #[cfg(not(unix))]
-    let _ = vrf;
+    let _ = device;
     if reuse {
         #[cfg(unix)]
         if let Err(e) = sock.set_reuse_port(true) {
@@ -1724,11 +1728,11 @@ pub fn bind_listeners(daemon: &Daemon) -> Result<Listeners, DnsmasqError> {
             let addr = runtime.bind_addr;
             let reuse = daemon.option_bool(crate::types::constants::OPT_NOWILD)
                 || daemon.option_bool(crate::types::constants::OPT_CLEVERBIND);
-            let vrf = match &runtime.bind_device {
-                Some(DhcpBindDevice::Vrf(v)) => Some(v.as_str()),
+            let before_bind = match &runtime.bind_device {
+                Some(DhcpBindDevice::BeforeBind(d)) => Some(d.as_str()),
                 _ => None,
             };
-            let sock = bind_dhcp4_socket(addr, reuse, vrf)
+            let sock = bind_dhcp4_socket(addr, reuse, before_bind)
                 .map_err(|e| DnsmasqError::Bind(addr.to_string(), e.to_string()))?;
             sock.set_nonblocking(true)?;
             // Upstream sets SO_BROADCAST unconditionally on this socket
@@ -2345,13 +2349,14 @@ async fn spawn_dhcp_task(
                     return Err(());
                 }
             }
-            // Binding 0.0.0.0 needs no VRF table lookup, so after `bind()` is
-            // fine on this fallback path.
-            Some(DhcpBindDevice::Vrf(device)) => {
+            // Only reached without a pre-bound socket (`bind_listeners` always
+            // makes one when DHCP is configured, binding the device first);
+            // here `bind()` has already happened, so bind the device after.
+            Some(DhcpBindDevice::BeforeBind(device)) => {
                 if let Err(e) = socket2::SockRef::from(dhcp_sock.as_ref())
                     .bind_device(Some(device.as_bytes()))
                 {
-                    tracing::error!("failed to bind DHCP socket to --bind-vrf {device}: {e}");
+                    tracing::error!("failed to bind DHCP socket to {device} (--bind-vrf): {e}");
                     return Err(());
                 }
             }
@@ -4479,9 +4484,11 @@ mod tests {
     #[test]
     fn dhcp_bind_device_prefers_the_interface_over_bind_vrf() {
         assert_eq!(dhcp_bind_device(None, None), None);
+        // Under --bind-vrf the chosen device is set before bind(), whichever
+        // it is: a --listen-address in the VRF is only local in its table.
         assert_eq!(
             dhcp_bind_device(Some("br0"), Some("vrf0")),
-            Some(DhcpBindDevice::Interface("br0".to_string()))
+            Some(DhcpBindDevice::BeforeBind("br0".to_string()))
         );
         assert_eq!(
             dhcp_bind_device(Some("br0"), None),
@@ -4489,7 +4496,7 @@ mod tests {
         );
         assert_eq!(
             dhcp_bind_device(None, Some("vrf0")),
-            Some(DhcpBindDevice::Vrf("vrf0".to_string()))
+            Some(DhcpBindDevice::BeforeBind("vrf0".to_string()))
         );
     }
 

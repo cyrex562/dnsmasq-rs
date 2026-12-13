@@ -529,13 +529,17 @@ Reference material:
   device with `SO_BINDTODEVICE`, *before* `bind()` (an address on a VRF slave is local only in
   the VRF's table). Purpose: serve interfaces enslaved to a Linux VRF without the host-wide
   `udp_l3mdev_accept`/`tcp_l3mdev_accept` sysctls. The DHCPv4 socket keeps upstream's
-  single-`--interface` binding (`whichdevice()`) when there is one: a VRF slave's socket
-  receives its traffic anyway, and two `--bind-interfaces` instances in one VRF bound to the VRF
-  device would form one `SO_REUSEPORT` group. Any failure is fatal (unlike upstream's DHCP
+  single-`--interface` binding (`whichdevice()`) when there is one, but sets it before `bind()`
+  under `bind-vrf` (a `listen-address` in the VRF): a VRF slave's socket receives its traffic
+  anyway, and two `--bind-interfaces` instances in one VRF bound to the VRF device would form
+  one `SO_REUSEPORT` group. Any failure is fatal (unlike upstream's DHCP
   `bindtodevice()`, which tolerates EPERM). Functional check in network namespaces:
   `sudo functional/vrf-bind-netns.sh [binary]` (DNS and DHCP through a VRF, names-only DNS,
   two networks in one VRF, unknown device refused). TCP DNS is not served yet, so there is no
   TCP listener to bind; `make_sock` binds TCP sockets too once one exists.
+  Open (pre-existing, not VRF-specific): with `listen-address`, the DHCPv4 socket binds the
+  first IPv4 listen address instead of `INADDR_ANY` (upstream `dhcp.c` `make_fd`), so it never
+  receives client broadcasts and hands out no leases.
 
 - [x] Wire the DNS answer cache into the live forward path.
   `run_forward_loop_on` now calls `forward::cache_upstream_reply` → `cache::cache_reply` →
