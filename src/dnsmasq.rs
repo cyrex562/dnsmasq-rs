@@ -608,8 +608,7 @@ pub enum RunResult {
 #[derive(Debug, Clone)]
 struct DhcpDaemonRuntime {
     bind_addr: SocketAddr,
-    bind_interface: Option<String>,
-    /// [`dhcp_bind_device`] of `bind_interface` and `--bind-vrf`.
+    /// [`dhcp_bind_device`] of the single `--interface` and `--bind-vrf`.
     bind_device: Option<DhcpBindDevice>,
     server: DhcpServerConfig,
     loop_opts: crate::dhcp::DhcpLoopOptions,
@@ -1092,7 +1091,6 @@ fn daemon_dhcp_runtime(daemon: &Daemon) -> Option<DhcpDaemonRuntime> {
     Some(DhcpDaemonRuntime {
         bind_addr: SocketAddr::from((bind_ip, server_port)),
         bind_device: dhcp_bind_device(bind_interface.as_deref(), daemon.bind_vrf.as_deref()),
-        bind_interface,
         server: DhcpServerConfig {
             pool_start: ctx.start,
             pool_end: ctx.end,
@@ -5109,7 +5107,7 @@ mod tests {
 
         let runtime = daemon_dhcp_runtime(&daemon).expect("dhcp runtime should be built");
         assert_eq!(runtime.bind_addr, SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1067)));
-        assert_eq!(runtime.bind_interface.as_deref(), Some("eth-test"));
+        assert_eq!(runtime.bind_device, Some(DhcpBindDevice::Interface("eth-test".to_string())));
         assert_eq!(runtime.loop_opts.reply_port_override, Some(1068));
     }
 
